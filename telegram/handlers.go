@@ -23,7 +23,6 @@ import (
 	"github.com/PaulSonOfLars/gotgbot/v2/ext"
 	"github.com/PaulSonOfLars/gotgbot/v2/ext/handlers"
 	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	waTypes "go.mau.fi/whatsmeow/types"
@@ -45,11 +44,14 @@ func AddTelegramHandlers() {
 		dispatcher = state.State.TelegramDispatcher
 	)
 
+	// gotgbot drops messages from bots unless AllowBot is set. Bot messages
+	// (Telegram bot-to-bot mode) still have to pass TgUpdateIsAuthorized, and
+	// command handlers keep ignoring bots, so bots can never run commands.
 	dispatcher.AddHandlerToGroup(handlers.NewMessage(
 		func(msg *gotgbot.Message) bool {
 			return msg.Chat.Id == cfg.Telegram.TargetChatID
 		}, BridgeTelegramToWhatsAppHandler,
-	), DispatcherForwardHandlerGroup)
+	).SetAllowBot(true), DispatcherForwardHandlerGroup)
 
 	// Handle edited messages from Telegram and mirror edits to WhatsApp
 	// Some versions of gotgbot may not expose a NewEditedMessage helper,
@@ -58,7 +60,7 @@ func AddTelegramHandlers() {
 		func(msg *gotgbot.Message) bool {
 			return msg.Chat.Id == cfg.Telegram.TargetChatID && msg.EditDate != 0
 		}, BridgeTelegramEditedToWhatsAppHandler,
-	).SetAllowEdited(true), DispatcherForwardHandlerGroup)
+	).SetAllowEdited(true).SetAllowBot(true), DispatcherForwardHandlerGroup)
 
 	commands = append(commands,
 		waTgBridgeCommand{
@@ -241,7 +243,10 @@ func BridgeTelegramToWhatsAppHandler(b *gotgbot.Bot, c *ext.Context) error {
 	var err error
 
 	if msgToReplyTo != nil && msgToReplyTo.ForumTopicCreated == nil {
-		stanzaID, participantID, waChatID, err = database.MsgIdGetWaFromTg(c.EffectiveChat.Id, msgToReplyTo.MessageId, msgToForward.MessageThreadId)
+		// The replied-to message may still be bridging, e.g. when a bot answers a command.
+		waitCtx, cancelWait := pairWaitContext(msgToReplyTo.Date)
+		stanzaID, participantID, waChatID, err = database.MsgIdWaitWaFromTg(waitCtx, c.EffectiveChat.Id, msgToReplyTo.MessageId, msgToForward.MessageThreadId)
+		cancelWait()
 		if err != nil {
 			return utils.TgReplyWithErrorByContext(b, c, "Failed to retreive a pair from database", err)
 		} else if stanzaID == "" {
@@ -331,8 +336,11 @@ func BridgeTelegramEditedToWhatsAppHandler(b *gotgbot.Bot, c *ext.Context) error
 		msgEdited = c.EffectiveMessage
 	)
 
-	// Find corresponding WhatsApp message id and chat
-	stanzaID, participantID, waChatID, err := database.MsgIdGetWaFromTg(c.EffectiveChat.Id, msgEdited.MessageId, msgEdited.MessageThreadId)
+	// Find corresponding WhatsApp message id and chat. The original may still be
+	// bridging, e.g. when a bot posts a placeholder and edits it right away.
+	waitCtx, cancelWait := pairWaitContext(msgEdited.Date)
+	stanzaID, participantID, waChatID, err := database.MsgIdWaitWaFromTg(waitCtx, c.EffectiveChat.Id, msgEdited.MessageId, msgEdited.MessageThreadId)
+	cancelWait()
 	if err != nil {
 		return utils.TgReplyWithErrorByContext(b, c, "Failed to retrieve mapping from database", err)
 	} else if stanzaID == "" {
@@ -707,19 +715,16 @@ func SyncContactsHandler(b *gotgbot.Bot, c *ext.Context) error {
 
 	utils.TgReplyTextByContext(b, c, "Starting syncing contacts... may take some time", nil, false)
 
-	waClient := state.State.WhatsAppClient
-
-	err := waClient.FetchAppState(context.Background(), appstate.WAPatchCriticalUnblockLow, false, false)
+	// An incremental sync only applies mutations newer than the cached version,
+	// so renamed contacts that were already stored never get refreshed. A full
+	// sync drops the cached version and re-downloads the whole contact snapshot.
+	synced, err := utils.WaSyncContacts(true)
 	if err != nil {
 		return utils.TgReplyWithErrorByContext(b, c, "Failed to sync contacts", err)
 	}
 
-	contacts, err := waClient.Store.Contacts.GetAllContacts(context.Background())
-	if err == nil {
-		database.ContactNameBulkAddOrUpdate(contacts)
-	}
-
-	_, err = utils.TgReplyTextByContext(b, c, "Successfully synced the contact list", nil, false)
+	_, err = utils.TgReplyTextByContext(b, c,
+		fmt.Sprintf("Successfully synced %d contacts", synced), nil, false)
 	return err
 }
 
@@ -1146,33 +1151,95 @@ func SyncTopicNamesHandler(b *gotgbot.Bot, c *ext.Context) error {
 		return utils.TgReplyWithErrorByContext(b, c, "failed to retreive chat thread pairs from database", err)
 	}
 
-	for _, pair := range chatThreadPairs {
-		var (
-			waChatId   = pair.ID
-			tgThreadId = pair.TgThreadId
-		)
+	// Topic names come from the local contact database, so refresh it from
+	// WhatsApp first. A failed refresh is not fatal: the names already stored
+	// are still applied.
+	if _, syncErr := utils.WaSyncContacts(false); syncErr != nil {
+		utils.TgReplyTextByContext(b, c,
+			"Could not refresh the WhatsApp contact list ("+html.EscapeString(syncErr.Error())+"), renaming topics with the names already stored", nil, false)
+	}
 
-		if waChatId == "status@broadcast" || waChatId == "calls" || waChatId == "mentions" {
+	groupsByJID := map[string]string{}
+	if waClient := state.State.WhatsAppClient; waClient != nil {
+		if groups, groupsErr := waClient.GetJoinedGroups(context.Background()); groupsErr == nil {
+			for _, group := range groups {
+				groupsByJID[group.JID.ToNonAD().String()] = group.Name
+			}
+		}
+	}
+
+	var (
+		renamed  int
+		failures []string
+	)
+	for _, pair := range chatThreadPairs {
+		waChatId := pair.ID
+		tgThreadId := pair.TgThreadId
+
+		if waChatId == "status@broadcast" || waChatId == "calls" || waChatId == "mentions" || tgThreadId == 0 {
 			continue
 		}
-		waChatJid, _ := utils.WaParseJID(waChatId)
+		waChatJid, ok := utils.WaParseJID(waChatId)
+		if !ok {
+			failures = append(failures, waChatId+": invalid WhatsApp id")
+			continue
+		}
 
-		var newName string
+		newName := ""
 		if waChatJid.Server == waTypes.GroupServer {
-			newName = utils.WaGetGroupName(waChatJid)
+			newName = groupsByJID[waChatJid.ToNonAD().String()]
+			if newName == "" {
+				newName = utils.WaGetGroupName(waChatJid)
+			}
 		} else {
 			newName = utils.WaGetContactName(waChatJid)
 		}
+		// Telegram rejects empty names and anything past 128 characters.
+		newName = strings.TrimSpace(newName)
+		if len([]rune(newName)) > 128 {
+			newName = string([]rune(newName)[:128])
+		}
+		if newName == "" {
+			failures = append(failures, waChatId+": WhatsApp returned no name")
+			continue
+		}
 
-		b.EditForumTopic(c.EffectiveChat.Id, tgThreadId, &gotgbot.EditForumTopicOpts{
-			Name:              newName,
-			IconCustomEmojiId: nil,
+		_, editErr := b.EditForumTopic(c.EffectiveChat.Id, tgThreadId, &gotgbot.EditForumTopicOpts{
+			Name: newName,
 		})
-		time.Sleep(5 * time.Second)
+		if editErr != nil && !tgTopicEditIsNoop(editErr) {
+			failures = append(failures, fmt.Sprintf("%s: %s", newName, editErr.Error()))
+			continue
+		}
+		renamed++
+		// editForumTopic is limited to 30 requests per second per chat.
+		time.Sleep(100 * time.Millisecond)
 	}
 
-	_, err = c.EffectiveMessage.Reply(b, "Successfully synced topic names", nil)
+	report := fmt.Sprintf("Synced %d of %d topic names", renamed, len(chatThreadPairs))
+	if len(failures) > 0 {
+		shown := failures
+		if len(shown) > 15 {
+			shown = shown[:15]
+		}
+		report += fmt.Sprintf("\n\n%d could not be renamed:", len(failures))
+		for _, failure := range shown {
+			report += "\n• " + html.EscapeString(failure)
+		}
+		if len(failures) > len(shown) {
+			report += fmt.Sprintf("\n• … and %d more", len(failures)-len(shown))
+		}
+	}
+
+	_, err = utils.TgReplyTextByContext(b, c, report, nil, false)
 	return err
+}
+
+// tgTopicEditIsNoop reports whether Telegram rejected the edit only because
+// the topic already has that name, which is a successful sync.
+func tgTopicEditIsNoop(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not modified") || strings.Contains(msg, "topic_not_modified")
 }
 
 func HelpCommandHandler(b *gotgbot.Bot, c *ext.Context) error {
